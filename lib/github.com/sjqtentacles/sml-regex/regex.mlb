@@ -1,0 +1,12 @@
+(* MLton basis file for the sml-regex library.
+ * Brings `structure Regex` into scope. *)
+local
+  $(SML_LIB)/basis/basis.mlb
+in
+  ast.sml
+  parse.sml
+  nfa.sml
+  pikevm.sml
+  regex.sig
+  regex.sml
+end
