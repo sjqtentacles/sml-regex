@@ -64,10 +64,20 @@ struct
                                   #"}" => (String.implode (List.rev cs), j + 1)
                                 | c => read (j + 1, c :: cs)
                         val (name, k) = read (i + 2, [])
+                        (* Parse a numeric group reference within the signed
+                           32-bit range.  Int.fromString RAISES Overflow past
+                           the fixed Int width (32-bit on MLton, 63-bit on
+                           Poly/ML); an out-of-range reference is invalid, so we
+                           map it to ~1 (nonexistent group -> dropped) rather
+                           than crashing on MLton / diverging from Poly/ML. *)
                         val gid =
                             if name = "" then ~1
                             else if Char.isDigit (String.sub (name, 0)) then
-                              (case Int.fromString name of SOME num => num | NONE => ~1)
+                              (case IntInf.fromString name of
+                                   SOME num => if num >= ~2147483648
+                                                  andalso num <= 2147483647
+                                               then IntInf.toInt num else ~1
+                                 | NONE => ~1)
                             else (case groupName r name of SOME g => g | NONE => ~1)
                       in case grpText gid of NONE => loop (k, acc) | SOME t => finish (t, k) end
                   | c =>

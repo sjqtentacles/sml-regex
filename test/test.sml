@@ -134,6 +134,19 @@ struct
                    (R.replaceStr (R.compile "(a)(b+)") "$2-$1" "xabbby" = "xbbb-ay")
     val () = check "replaceStr ${name}"
                    (R.replaceStr (R.compile "(?<x>a+)") "${x}!" "baa" = "baa!")
+    (* An oversized numeric ${n} group reference must not raise Overflow on
+       32-bit int (MLton) nor diverge from Poly/ML: it is out of range, so it
+       expands to nothing (same as any nonexistent group), and the rest of the
+       template is preserved. *)
+    val () = check "replaceStr oversized ${99999999999} dropped"
+                   (R.replaceStr (R.compile "(a)(b+)") "[${99999999999}]" "xabbby"
+                    = "x[]y")
+    val () = check "replaceStr ${2147483648} (2^31) dropped"
+                   (R.replaceStr (R.compile "(a)(b+)") "[${2147483648}]" "xabbby"
+                    = "x[]y")
+    val () = check "replaceStr oversized ref keeps valid $1"
+                   (R.replaceStr (R.compile "(a)(b+)") "$1${99999999999}" "xabbby"
+                    = "xay")
     val () = check "split on comma"
                    (R.split (R.compile ",") "a,b,c" = ["a","b","c"])
 

@@ -75,7 +75,15 @@ for the leftmost Perl-style match at each position.
 
 ## Portability
 
-Pure Standard ML (Basis library only). Verified on **MLton** and **Poly/ML**.
+Pure Standard ML (Basis library only). Verified on **MLton** and **Poly/ML**,
+with **byte-identical** test output across both.
+
+Numeric `${n}` group references in replacement templates are parsed within the
+signed 32-bit range (`-2147483648` .. `2147483647`); a larger index is treated
+as a nonexistent group and expands to nothing. Both compilers use a
+fixed-width default `int` (32-bit on MLton, 63-bit on Poly/ML), so a plain
+`Int.fromString` on an oversized index would raise `Overflow` on MLton while
+succeeding on Poly/ML — the range check keeps the two byte-identical.
 
 ## Building and testing
 
