@@ -1,0 +1,7 @@
+$(SML_LIB)/basis/basis.mlb
+
+../lib/github.com/sjqtentacles/sml-regex/regex.mlb
+
+../lib/github.com/sjqtentacles/sml-rederiv/rederiv.mlb
+
+demo.sml

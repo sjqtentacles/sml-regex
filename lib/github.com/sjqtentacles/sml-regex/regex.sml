@@ -51,7 +51,7 @@ struct
             if i >= n then String.implode (List.rev acc)
             else if String.sub (rep, i) = #"$" andalso i + 1 < n then
               let
-                fun finish (text, k) = loop (k, String.explode text @ acc)
+                fun finish (text, k) = loop (k, List.rev (String.explode text) @ acc)
               in
                 case String.sub (rep, i + 1) of
                     #"$" => loop (i + 2, #"$" :: acc)
