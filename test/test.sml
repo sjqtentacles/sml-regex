@@ -249,7 +249,10 @@ struct
     val () = fullIs "escaped punctuation" "\\.\\*\\\\\\-\\/" ".*\\-/" "true"
     val () = rejects "\\1" "(a)\\1" "backreferences are not supported"
     val () = rejects "\\k<n>" "(?<n>a)\\k<n>" "backreferences are not supported"
-    val () = rejects "\\q" "\\q" "unknown escape \\q"
+    val () = rejects "\\Z" "a\\Z" "unknown escape \\Z"
+    val () = fullIs "letters without a meaning in Perl stand for themselves"
+               "\\i\\j\\m\\q\\y\\I\\J\\M\\O\\T\\Y[\\q]" "ijmqyIJMOTYq" "true"
+    val () = fullIs "\\_ \\- \\@ \\: \\< \\\"" "\\_\\-\\@\\:\\<\\\"[\\_\\-]" "_-@:<\"_" "true"
     val () = rejects "\\x4" "\\x4" "\\x needs two hex digits"
     val () = rejects "\\x4g" "\\x4g" "\\x needs two hex digits"
     val () = rejects "trailing backslash" "a\\" "trailing backslash"
@@ -288,7 +291,7 @@ struct
     val () = findIs "(?m) only after the flag" "^a$(?m)" "b\na" "none"
     val () = findIs "(?m)$ before a newline" "(?m)a$" "a\nb" "(0,1)"
     val () = rejects "unknown flag" "(?q)a" "unknown flag q"
-    val () = rejects "(?i-)" "(?i-)a" "missing flag after -"
+    val () = fullIs "nothing after -" "(?i-)a(?-)b(?s-:.)" "AB\n" "true"
 
     (* ==== 19. Named groups ==== *)
     val () = section "named groups"
@@ -296,10 +299,16 @@ struct
     val () = check "(?P<y>...) name" (R.groupName (R.compile "(?P<y>a)") "y" = SOME 1)
     val () = check "name with digits and _"
                (R.groupName (R.compile "(?<_a1>a)") "_a1" = SOME 1)
-    val () = rejects "empty name" "(?<>a)" "invalid group name"
-    val () = rejects "name starting with a digit" "(?<1a>a)" "invalid group name"
-    val () = rejects "name with punctuation" "(?P<a-b>a)" "invalid group name"
-    val () = rejects "duplicate name" "(?<n>a)(?<n>b)" "duplicate group name n"
+    val () = rejects "empty name" "(?<>a)" "empty group name"
+    val () = check "name with punctuation"
+               (R.groupName (R.compile "(?<first-name>a)") "first-name" = SOME 1)
+    val () = checkString "${name} with punctuation or a leading digit"
+               ("b.a", R.replaceStr (R.compile "(?<x-y>a)(?<2nd>b)") "${2nd}.${x-y}" "ab")
+    val twice = R.compile "(?<n>a)|(?<n>b)"
+    val () = checkInt "a name used twice keeps both groups" (2, R.nGroups twice)
+    val () = check "groupName gives the first of them" (R.groupName twice "n" = SOME 1)
+    val () = checkString "${n} is the group that took part"
+               ("[a][b]", R.replaceStr twice "[${n}]" "ab")
     val () = List.app
                (fn pat => rejects pat pat "lookaround is not supported")
                ["(?=a)", "(?!a)", "(?<=a>b)", "(?<!a>b)"]
@@ -342,9 +351,14 @@ struct
     val as1000 = String.implode (List.tabulate (1000, fn _ => #"a"))
     val () = fullIs "a{1000} accepted" "a{1000}" as1000 "true"
     val () = fullIs "a{0,1000} accepted" "a{0,1000}" as1000 "true"
+    val as5000 = String.concat (List.tabulate (5, fn _ => as1000))
+    val () = List.app (fn pat => fullIs pat pat as5000 "true")
+               ["a{5000}", "a{1001,}", "a{0,20000}", "(?:a{1000}){5}", "a{0,20000}?"]
+    val () = fullIs "a{5001}" "a{5001}" as5000 "false"
     val () = List.app
-               (fn pat => rejects pat pat "repeat count above 1000")
-               ["a{1001}", "a{1001,}", "a{0,1001}", "a{2147483648}", "a{99999999999999999999}"]
+               (fn pat => rejects pat pat "pattern too large")
+               ["a{500000}", "a{500001,}", "a{0,2147483647}", "a{2147483648}",
+                "a{99999999999999999999}"]
     val () = rejects "nested counts" "((a{1000}){1000}){1000}" "pattern too large"
     val () = rejects "nested counts of nothing" "(?:(?:(?:){1000}){1000}){1000}" "pattern too large"
     fun nested 0 = "a" | nested k = "(" ^ nested (k - 1) ^ ")+"

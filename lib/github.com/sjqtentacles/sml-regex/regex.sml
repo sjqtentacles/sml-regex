@@ -62,15 +62,19 @@ struct
             let
               fun go ([], gid) = gid
                 | go (c :: cs, gid) =
-                    if not (Char.isDigit c) then ~1
-                    else
-                      let val gid' = gid * 10 + (Char.ord c - Char.ord #"0")
-                      in if gid' >= ngroups then ~1 else go (cs, gid') end
+                    let val gid' = gid * 10 + (Char.ord c - Char.ord #"0")
+                    in if gid' >= ngroups then ~1 else go (cs, gid') end
             in go (String.explode name, 0) end
+        (* A name can belong to several groups, as in (?<n>a)|(?<n>b): the first
+           one that took part counts. *)
         fun named name =
-            if name = "" then ~1
-            else if Char.isDigit (String.sub (name, 0)) then numbered name
-            else (case groupName r name of SOME g => g | NONE => ~1)
+            if name <> "" andalso List.all Char.isDigit (String.explode name)
+            then grpText (numbered name)
+            else
+              case List.find (fn (x, g) => x = name andalso Option.isSome (Vector.sub (groups, g)))
+                             (#names r) of
+                  SOME (_, g) => grpText g
+                | NONE => ""
         fun extend (gid, i) =
             case digitAt i of
                 SOME d =>
@@ -90,8 +94,7 @@ struct
                 | #"{" =>
                     (case closing (i + 2) of
                          SOME k =>
-                           loop (k + 1, grpText (named (String.substring (rep, i + 2, k - i - 2)))
-                                        :: acc)
+                           loop (k + 1, named (String.substring (rep, i + 2, k - i - 2)) :: acc)
                        | NONE => loop (i + 1, "$" :: acc))
                 | _ =>
                     (case digitAt (i + 1) of

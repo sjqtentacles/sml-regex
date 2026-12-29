@@ -27,7 +27,7 @@ inputs like `a*a*a*...a*b`.
 literals            a b c ...
 .                   any single character (respects (?s) dotall)
 *  +  ?  *?  +?  ?? greedy / lazy quantifiers
-{m} {m,} {m,n}      bounded repetition, lazy with a trailing ?; counts up to 1000
+{m} {m,} {m,n}      bounded repetition, lazy with a trailing ?
 |                   ordered alternation
 ( )                 capturing group
 (?: )               non-capturing group
@@ -41,8 +41,13 @@ literals            a b c ...
 \\c                 escape a metacharacter
 ```
 
-Any other backslash before a letter or digit raises `Syntax`, and so do group
-names that are repeated or not of the form `[A-Za-z_][A-Za-z0-9_]*`.
+A backslash before any other letter or digit raises `Syntax`, except before the
+letters `i j m q y I J M O T Y`, which have no such meaning in Perl and stand for
+themselves. A pattern that compiles to more than 500000 instructions (about two
+per literal character, times any repeat count) also raises `Syntax`.
+
+A group name may be used more than once, as in `(?<n>a)|(?<n>b)`: `groupName`
+returns the first such group and `${n}` inserts the first one that took part.
 
 In `replaceStr` templates, `$n`, `${n}` and `${name}` insert a group (empty if it
 does not exist), `$$` is a dollar sign, and any other `$` is literal. `$10` is

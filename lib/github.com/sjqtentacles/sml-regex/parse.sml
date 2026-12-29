@@ -22,9 +22,6 @@ struct
       , names : (string * int) list
       }
 
-  (* Largest repeat count accepted in {m}, {m,} and {m,n}. *)
-  val maxRepeat = 1000
-
   fun repeatExactly (_, 0) = Empty
     | repeatExactly (n, m) = Seq (List.tabulate (m, fn _ => n))
 
@@ -50,10 +47,6 @@ struct
       then Class (String.str c, foldPred fl (fn x => x = c))
       else Char c
 
-  fun validName name =
-      name <> "" andalso not (Char.isDigit (String.sub (name, 0)))
-      andalso List.all isWord (String.explode name)
-
   fun parse input =
       let
         val s = input
@@ -61,10 +54,19 @@ struct
         val groupCtr = ref 1
         val names = ref ([] : (string * int) list)
 
+        (* Copies made by the counted repeats so far. Each copy compiles to at
+           least one instruction, so a pattern over the limit can be rejected
+           before it is expanded. *)
+        val copies = ref 0
+        fun countCopies k =
+            ( copies := !copies + k
+            ; if !copies > maxInstrs then raise Syntax "pattern too large" else ())
+
         fun peek i = if i < n then SOME (String.sub (s, i)) else NONE
 
         (* Read "i", "ms-i" and the like from j, applying them to fl. Returns the
-           new flags and the index of the closing ')' or ':'. *)
+           new flags and the index of the closing ')' or ':'. As in Perl, there
+           may be no flag after the '-'. *)
         fun parseFlags (j, fl) =
             let
               fun set (c, {icase, multiline, dotall} : flags, on) =
@@ -73,18 +75,17 @@ struct
                     | #"m" => {icase = icase, multiline = on, dotall = dotall}
                     | #"s" => {icase = icase, multiline = multiline, dotall = on}
                     | _ => raise Syntax ("unknown flag " ^ String.str c)
-              fun read (j, fl, on, needFlag) =
+              fun read (j, fl, on) =
                   case peek j of
                       NONE => raise Syntax "unterminated group"
                     | SOME c =>
                         if c = #")" orelse c = #":"
-                        then if needFlag then raise Syntax "missing flag after -"
-                             else (fl, j)
-                        else if c = #"-" andalso on then read (j + 1, fl, false, true)
+                        then (fl, j)
+                        else if c = #"-" andalso on then read (j + 1, fl, false)
                         else if Char.isAlpha c
-                        then read (j + 1, set (c, fl, on), on, false)
+                        then read (j + 1, set (c, fl, on), on)
                         else raise Syntax "invalid group"
-            in read (j, fl, true, false) end
+            in read (j, fl, true) end
 
         fun parseRegex (i, fl) = parseAlt (i, fl)
 
@@ -145,21 +146,16 @@ struct
                                    val (quant, k') =
                                        if peek k = SOME #"?" then (Lazy, k + 1)
                                        else (Greedy, k)
-                                   fun limit m =
-                                       if m > maxRepeat
-                                       then raise Syntax "repeat count above 1000"
-                                       else ()
-                                   val () = limit lo
                                    val r =
                                        case hiOpt of
-                                           NONE => repeatAtLeast (acc, lo, quant)
-                                         | SOME NONE => repeatExactly (acc, lo)
+                                           NONE => (countCopies lo; repeatAtLeast (acc, lo, quant))
+                                         | SOME NONE => (countCopies lo; repeatExactly (acc, lo))
                                          | SOME (SOME hi) =>
-                                             ( limit hi
-                                             ; if hi < lo
-                                               then raise Syntax
-                                                      "quantifier range {m,n} has m > n"
-                                               else repeatBounded (acc, lo, hi, quant))
+                                             if hi < lo
+                                             then raise Syntax
+                                                    "quantifier range {m,n} has m > n"
+                                             else ( countCopies hi
+                                                  ; repeatBounded (acc, lo, hi, quant))
                                  in more (r, k', fj, q) end
                              | NONE => (acc, j, fj))
                       | _ => (acc, j, fj)
@@ -167,13 +163,13 @@ struct
 
         and parseBrace i =
             let
-              (* Counts saturate just above maxRepeat, so they cannot overflow. *)
+              (* Counts saturate just above maxInstrs, so they cannot overflow. *)
               fun digits (j, acc, seen) =
                   case peek j of
                       SOME c =>
                         if Char.isDigit c
                         then digits (j + 1,
-                                     Int.min (maxRepeat + 1,
+                                     Int.min (maxInstrs + 1,
                                               acc * 10 + (Char.ord c - Char.ord #"0")),
                                      true)
                         else (j, acc, seen)
@@ -235,10 +231,7 @@ struct
               val j = close i
               val name = String.substring (s, i, j - i)
               val () =
-                  if not (validName name) then raise Syntax "invalid group name"
-                  else if List.exists (fn (x, _) => x = name) (!names)
-                  then raise Syntax ("duplicate group name " ^ name)
-                  else ()
+                  if name = "" then raise Syntax "empty group name" else ()
               val gid = !groupCtr before groupCtr := !groupCtr + 1
               val () = names := (name, gid) :: !names
               val (r, k) = parseBody (j + 1, fl)
@@ -313,8 +306,10 @@ struct
                        | _ =>
                            if c = #"k" orelse Char.isDigit c
                            then raise Syntax "backreferences are not supported"
-                           else if Char.isAlpha c
+                           else if Char.isAlpha c andalso not (Char.contains "ijmqyIJMOTY" c)
                            then raise Syntax ("unknown escape \\" ^ String.str c)
+                           (* punctuation, and the letters that have no meaning
+                              after a backslash in Perl either *)
                            else (Lit c, i + 1))
             end
 

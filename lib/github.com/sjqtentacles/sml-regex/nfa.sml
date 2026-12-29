@@ -25,9 +25,6 @@ struct
       , names : (string * int) list
       }
 
-  (* Bounds the expansion of nested counted repeats. *)
-  val maxInstrs = 200000
-
   fun patch (code, holes, target) =
       List.app
         (fn (pc, first) =>
@@ -72,7 +69,12 @@ struct
               val right : frag = compileRight ()
               val () = patchFrags ([(splitPc, true)], #start left)
               val () = patchFrags ([(splitPc, false)], #start right)
-            in {start = splitPc, out = #out left @ #out right} end
+              (* The order of the holes is irrelevant. Consing a single one keeps
+                 the nested x(x(x)?)? of a bounded repeat linear. *)
+              fun join ([x], ys) = x :: ys
+                | join (xs, [y]) = y :: xs
+                | join (xs, ys) = xs @ ys
+            in {start = splitPc, out = join (#out left, #out right)} end
 
         (* x+: the body, then a split that prefers the body again when greedy
            and the exit when lazy. *)

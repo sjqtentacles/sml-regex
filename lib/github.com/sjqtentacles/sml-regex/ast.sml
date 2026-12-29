@@ -34,6 +34,10 @@ struct
 
   exception Syntax of string
 
+  (* Largest compiled program, in instructions. It bounds the expansion of
+     counted repeats, nested ones included. *)
+  val maxInstrs = 500000
+
   fun isWord c =
       Char.isAlphaNum c orelse c = #"_"
 
