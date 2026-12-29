@@ -27,17 +27,26 @@ inputs like `a*a*a*...a*b`.
 literals            a b c ...
 .                   any single character (respects (?s) dotall)
 *  +  ?  *?  +?  ?? greedy / lazy quantifiers
-{m} {m,} {m,n}      bounded repetition
+{m} {m,} {m,n}      bounded repetition, lazy with a trailing ?; counts up to 1000
 |                   ordered alternation
 ( )                 capturing group
 (?: )               non-capturing group
 (?<name> ) (?P<name> )  named capture
-[abc] [a-z] [^...]  character classes
+[abc] [a-z] [^...]  character classes; \d \w \s and escapes work inside
 \d \D \w \W \s \S  shorthand classes
 ^ $ \A \z \b \B    anchors
-(?i) (?m) (?s)     inline / leading flags
+(?i) (?m) (?s)     flags until the end of the enclosing group; (?s-i) clears i
+(?i: )             flags for one non-capturing group
+\n \t \r \f \v \a \e \0 \xHH   control characters and hex codes
 \\c                 escape a metacharacter
 ```
+
+Any other backslash before a letter or digit raises `Syntax`, and so do group
+names that are repeated or not of the form `[A-Za-z_][A-Za-z0-9_]*`.
+
+In `replaceStr` templates, `$n`, `${n}` and `${name}` insert a group (empty if it
+does not exist), `$$` is a dollar sign, and any other `$` is literal. `$10` is
+group 10 if the pattern has one, otherwise group 1 followed by `0`.
 
 ## Out of scope
 
@@ -51,12 +60,10 @@ Use a backtracking engine if you need those features.
 
 ## Known limitations
 
-- **`(?i)` and character classes**: prior to the current version, `(?i)` only
-  case-folded literal characters (`IChar`); character classes (`[a-z]`) baked
-  their predicate at parse time and the VM ignored `icase` when evaluating
-  them. This is **fixed**: the VM now applies `Char.toLower`/`Char.toUpper`
-  before testing class predicates when `icase` is set.
-  `(?i)[a-z]` now correctly matches uppercase letters.
+- **Loops over empty matches**: when a repeated group can match the empty
+  string, as in `(a*)*` or `(?:a||b)*`, an iteration that matches nothing is
+  not entered once an earlier one has consumed input. The span of the match or
+  of the group can then differ from Perl's. RE2 has the same difference.
 
 - **`replaceStr` multi-character group expansion**: `expandRep` accumulated
   substituted group text in the same reverse-then-final-`List.rev` buffer
@@ -111,12 +118,10 @@ Pattern: (?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})
 Pure Standard ML (Basis library only). Verified on **MLton** and **Poly/ML**,
 with **byte-identical** test output across both.
 
-Numeric `${n}` group references in replacement templates are parsed within the
-signed 32-bit range (`-2147483648` .. `2147483647`); a larger index is treated
-as a nonexistent group and expands to nothing. Both compilers use a
-fixed-width default `int` (32-bit on MLton, 63-bit on Poly/ML), so a plain
-`Int.fromString` on an oversized index would raise `Overflow` on MLton while
-succeeding on Poly/ML — the range check keeps the two byte-identical.
+The default `int` is 32-bit on MLton and 63-bit on Poly/ML, so numbers in
+patterns and templates are bounded before they can overflow: an oversized
+`${n}` is a nonexistent group and expands to nothing, and an oversized repeat
+count raises `Syntax`.
 
 ## Building and testing
 
@@ -154,7 +159,7 @@ lib/github.com/sjqtentacles/sml-regex/
   regex.sml          public facade
   regex.mlb
 test/
-  test.sml           assertion suite (11 sections)
+  test.sml           assertion suite (23 sections)
 .github/workflows/ci.yml
 ```
 
