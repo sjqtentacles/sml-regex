@@ -1,4 +1,8 @@
-(* pikevm.sml — Russ Cox Pike VM over a Thompson NFA. *)
+(* pikevm.sml — Russ Cox Pike VM over a Thompson NFA.
+
+   Thread lists are kept in priority order, highest first: the first thread to
+   reach a pc at a given position is the one Perl's backtracking would try
+   first, so later arrivals at that pc are dropped. *)
 
 structure PikeVm =
 struct
@@ -19,13 +23,9 @@ struct
   fun isWordAt (s, i) =
       i >= 0 andalso i < String.size s andalso isWord (String.sub (s, i))
 
-  fun bolOk (s, pos, multiline) =
-      pos = 0
-      orelse (multiline andalso pos > 0 andalso String.sub (s, pos - 1) = #"\n")
+  fun bolOk (s, pos) = pos = 0 orelse String.sub (s, pos - 1) = #"\n"
 
-  fun eolOk (s, pos, multiline) =
-      pos = String.size s
-      orelse (multiline andalso String.sub (s, pos) = #"\n")
+  fun eolOk (s, pos) = pos = String.size s orelse String.sub (s, pos) = #"\n"
 
   fun wordBOk (s, pos) = isWordAt (s, pos - 1) <> isWordAt (s, pos)
 
@@ -35,7 +35,8 @@ struct
   fun threadPc ({pc, caps = _} : thread) = pc
   fun threadCaps ({pc = _, caps} : thread) = caps
 
-  fun addThread (instrs, fl, s, pos, pc, caps, acc, seen) =
+  (* acc is in reverse priority order. *)
+  fun addThread (instrs, s, pos, pc, caps, acc, seen) =
       if pc < 0 orelse pc >= Array.length instrs orelse Array.sub (seen, pc)
       then acc
       else
@@ -43,74 +44,69 @@ struct
         in
           case Array.sub (instrs, pc) of
               ISplit (a, b) =>
-                addThread (instrs, fl, s, pos, a, caps,
-                           addThread (instrs, fl, s, pos, b, caps, acc, seen), seen)
-            | IJump t => addThread (instrs, fl, s, pos, t, caps, acc, seen)
+                addThread (instrs, s, pos, b, caps,
+                           addThread (instrs, s, pos, a, caps, acc, seen), seen)
+            | IJump t => addThread (instrs, s, pos, t, caps, acc, seen)
             | ISave i =>
                 let val caps' = copyCaps caps
                 in Array.update (caps', i, pos);
-                   addThread (instrs, fl, s, pos, pc + 1, caps', acc, seen) end
+                   addThread (instrs, s, pos, pc + 1, caps', acc, seen) end
             | IMatch => {pc = pc, caps = caps} :: acc
             | IBol =>
-                if bolOk (s, pos, #multiline fl)
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                if bolOk (s, pos)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | IEol =>
-                if eolOk (s, pos, #multiline fl)
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                if eolOk (s, pos)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | IBos =>
                 if pos = 0
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | IEos =>
                 if pos = String.size s
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | IWordB =>
                 if wordBOk (s, pos)
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | INotWordB =>
                 if not (wordBOk (s, pos))
-                then addThread (instrs, fl, s, pos, pc + 1, caps, acc, seen)
+                then addThread (instrs, s, pos, pc + 1, caps, acc, seen)
                 else acc
             | _ => {pc = pc, caps = caps} :: acc
         end
 
-  fun epsilon ({instrs, flags, ...} : prog, s, pos, threads) =
+  fun epsilon ({instrs, ...} : prog, s, pos, threads) =
       let
         val seen = Array.array (Array.length instrs, false)
-        fun fold ([], acc) = acc
+        fun fold ([], acc) = List.rev acc
           | fold (t :: ts, acc) =
-              fold (ts, addThread (instrs, flags, s, pos, threadPc t, threadCaps t, acc, seen))
+              fold (ts, addThread (instrs, s, pos, threadPc t, threadCaps t, acc, seen))
       in fold (threads, []) end
 
-  fun runStep ({instrs, flags, ...} : prog, s, pos, threads) =
+  fun runStep ({instrs, ...} : prog, s, pos, threads) =
       let
         val n = String.size s
         val c = if pos < n then SOME (String.sub (s, pos)) else NONE
-        val icase = #icase flags
-        val dotall = #dotall flags
         fun consume {pc, caps} =
             case Array.sub (instrs, pc) of
                 IChar ch =>
                   (case c of
-                       SOME c' => if eqChar (c', ch, icase) then SOME {pc=pc+1,caps=caps} else NONE
+                       SOME c' => if c' = ch then SOME {pc=pc+1,caps=caps} else NONE
                      | NONE => NONE)
               | IAny =>
                   (case c of
                        SOME c' =>
-                         if dotall orelse c' <> #"\n" then SOME {pc=pc+1,caps=caps}
+                         if c' <> #"\n" then SOME {pc=pc+1,caps=caps}
                          else NONE
                      | NONE => NONE)
               | IClass pred =>
                   (case c of
                        SOME c' =>
-                         if icase
-                         then if pred c' orelse pred (Char.toLower c') orelse pred (Char.toUpper c')
-                              then SOME {pc=pc+1,caps=caps} else NONE
-                         else if pred c' then SOME {pc=pc+1,caps=caps} else NONE
+                         if pred c' then SOME {pc=pc+1,caps=caps} else NONE
                      | NONE => NONE)
               | _ => NONE
       in List.mapPartial consume threads end
@@ -128,27 +124,17 @@ struct
         val ngroup = ncap div 2 - 1
       in {start = start, len = endPos - start, groups = capsToGroups (caps, ngroup)} end
 
-  fun preferEnd ({lazy, alt, ...} : prog, whole, endPos, end') =
-      if whole then endPos > end'
-      else if lazy orelse alt then endPos < end'
-      else endPos > end'
-
-  fun updateBest (p, whole, clist, best) =
-      let val {instrs, ...} = p
-      in
-        List.foldl
-          (fn (t, b) =>
-             if isMatchInstr (Array.sub (instrs, threadPc t)) then
-               let val endPos = Array.sub (threadCaps t, 1)
-               in case b of
-                    NONE => SOME t
-                  | SOME t' =>
-                      let val end' = Array.sub (threadCaps t', 1)
-                      in if preferEnd (p, whole, endPos, end') then SOME t else b end
-               end
-             else b)
-          best clist
-      end
+  (* Split a thread list at its first match: the threads before it stay alive,
+     those behind it have lower priority and are dropped. In whole-string mode
+     only a match at the end of the input counts. *)
+  fun takeMatch ({instrs, ...} : prog, accept, clist) =
+      let
+        fun go ([], live) = (List.rev live, NONE)
+          | go (t :: ts, live) =
+              if not (isMatchInstr (Array.sub (instrs, threadPc t))) then go (ts, t :: live)
+              else if accept then (List.rev live, SOME t)
+              else go (ts, live)
+      in go (clist, []) end
 
   fun runFrom (p as {start, ncap, ...} : prog, s, pos, whole) =
       let
@@ -156,13 +142,12 @@ struct
         val caps0 = Array.array (ncap, ~1)
         val clist0 = epsilon (p, s, pos, [{pc = start, caps = caps0}])
         fun loop (i, clist, best) =
-            let val best' = updateBest (p, whole, clist, best)
-            in if i > n then best'
-               else
-                 let
-                   val stepped = if i < n then runStep (p, s, i, clist) else []
-                   val clist' = epsilon (p, s, i + 1, stepped)
-                 in loop (i + 1, clist', best') end
+            let
+              val (live, found) = takeMatch (p, not whole orelse i = n, clist)
+              val best' = case found of NONE => best | SOME _ => found
+            in
+              if i >= n orelse List.null live then best'
+              else loop (i + 1, epsilon (p, s, i + 1, runStep (p, s, i, live)), best')
             end
       in
         case loop (pos, clist0, NONE) of

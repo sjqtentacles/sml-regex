@@ -38,53 +38,71 @@ struct
            SOME (_, g) => SOME g
          | NONE => NONE)
 
+  (* Template grammar: "$$" is a dollar sign; "$" and digits is a numbered group,
+     taking as many digits as still name an existing group; "${digits}" and
+     "${name}" are explicit. A group that does not exist or did not take part
+     expands to nothing. Any other "$" is literal. *)
   fun expandRep (r, s, groups, rep) =
       let
         val n = String.size rep
+        val ngroups = Vector.length groups
+        fun digitAt i =
+            if i < n andalso Char.isDigit (String.sub (rep, i))
+            then SOME (Char.ord (String.sub (rep, i)) - Char.ord #"0")
+            else NONE
         fun grpText gid =
-            if gid < 0 orelse gid >= Vector.length groups then NONE
+            if gid < 0 orelse gid >= ngroups then ""
             else
               (case Vector.sub (groups, gid) of
-                   NONE => NONE
-                 | SOME (st, ln) => SOME (String.substring (s, st, ln)))
+                   NONE => ""
+                 | SOME (st, ln) => String.substring (s, st, ln))
+        (* Stops as soon as the number exceeds the group count, so an oversized
+           reference cannot overflow. *)
+        fun numbered name =
+            let
+              fun go ([], gid) = gid
+                | go (c :: cs, gid) =
+                    let val gid' = gid * 10 + (Char.ord c - Char.ord #"0")
+                    in if gid' >= ngroups then ~1 else go (cs, gid') end
+            in go (String.explode name, 0) end
+        (* A name can belong to several groups, as in (?<n>a)|(?<n>b): the first
+           one that took part counts. *)
+        fun named name =
+            if name <> "" andalso List.all Char.isDigit (String.explode name)
+            then grpText (numbered name)
+            else
+              case List.find (fn (x, g) => x = name andalso Option.isSome (Vector.sub (groups, g)))
+                             (#names r) of
+                  SOME (_, g) => grpText g
+                | NONE => ""
+        fun extend (gid, i) =
+            case digitAt i of
+                SOME d =>
+                  if gid > 0 andalso gid < ngroups andalso gid * 10 + d < ngroups
+                  then extend (gid * 10 + d, i + 1)
+                  else (gid, i)
+              | NONE => (gid, i)
+        fun closing i =
+            if i >= n then NONE
+            else if String.sub (rep, i) = #"}" then SOME i
+            else closing (i + 1)
         fun loop (i, acc) =
-            if i >= n then String.implode (List.rev acc)
+            if i >= n then String.concat (List.rev acc)
             else if String.sub (rep, i) = #"$" andalso i + 1 < n then
-              let
-                fun finish (text, k) = loop (k, List.rev (String.explode text) @ acc)
-              in
-                case String.sub (rep, i + 1) of
-                    #"$" => loop (i + 2, #"$" :: acc)
-                  | #"{" =>
-                      let
-                        fun read (j, cs) =
-                            if j >= n then (String.implode (List.rev cs), j)
-                            else
-                              case String.sub (rep, j) of
-                                  #"}" => (String.implode (List.rev cs), j + 1)
-                                | c => read (j + 1, c :: cs)
-                        val (name, k) = read (i + 2, [])
-                        (* Parse a numeric group reference within the signed
-                           32-bit range.  Int.fromString RAISES Overflow past
-                           the fixed Int width (32-bit on MLton, 63-bit on
-                           Poly/ML); an out-of-range reference is invalid, so we
-                           map it to ~1 (nonexistent group -> dropped) rather
-                           than crashing on MLton / diverging from Poly/ML. *)
-                        val gid =
-                            if name = "" then ~1
-                            else if Char.isDigit (String.sub (name, 0)) then
-                              (case IntInf.fromString name of
-                                   SOME num => if num >= ~2147483648
-                                                  andalso num <= 2147483647
-                                               then IntInf.toInt num else ~1
-                                 | NONE => ~1)
-                            else (case groupName r name of SOME g => g | NONE => ~1)
-                      in case grpText gid of NONE => loop (k, acc) | SOME t => finish (t, k) end
-                  | c =>
-                      let val gid = Char.ord c - Char.ord #"0"
-                      in case grpText gid of NONE => loop (i + 2, acc) | SOME t => finish (t, i + 2) end
-              end
-            else loop (i + 1, String.sub (rep, i) :: acc)
+              case String.sub (rep, i + 1) of
+                  #"$" => loop (i + 2, "$" :: acc)
+                | #"{" =>
+                    (case closing (i + 2) of
+                         SOME k =>
+                           loop (k + 1, named (String.substring (rep, i + 2, k - i - 2)) :: acc)
+                       | NONE => loop (i + 1, "$" :: acc))
+                | _ =>
+                    (case digitAt (i + 1) of
+                         SOME d =>
+                           let val (gid, k) = extend (d, i + 2)
+                           in loop (k, grpText gid :: acc) end
+                       | NONE => loop (i + 1, "$" :: acc))
+            else loop (i + 1, String.str (String.sub (rep, i)) :: acc)
       in loop (0, []) end
 
   fun replace r f s =

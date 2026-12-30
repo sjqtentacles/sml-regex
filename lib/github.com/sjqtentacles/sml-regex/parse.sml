@@ -1,9 +1,11 @@
-(* parse.sml — surface-syntax parser producing an AST + metadata. *)
+(* parse.sml — surface-syntax parser producing an AST + metadata.
+
+   Flags are resolved here: they are scoped to the enclosing group, and the AST
+   already spells out their effect (folded sets, line or text anchors). *)
 
 structure Parse :> sig
   type parsed =
       { ast : Ast.node
-      , flags : Ast.flags
       , ngroup : int
       , names : (string * int) list
       }
@@ -16,7 +18,6 @@ struct
 
   type parsed =
       { ast : node
-      , flags : flags
       , ngroup : int
       , names : (string * int) list
       }
@@ -24,12 +25,27 @@ struct
   fun repeatExactly (_, 0) = Empty
     | repeatExactly (n, m) = Seq (List.tabulate (m, fn _ => n))
 
-  fun repeatBounded (n, m, hi) =
-      Seq (List.tabulate (m, fn _ => n)
-           @ List.tabulate (hi - m, fn _ => Quest (n, Greedy)))
+  (* The optional part nests, x(x(x)?)?, so that a lazy repeat tries every way
+     to match k copies before any way to match k + 1. *)
+  fun repeatBounded (n, m, hi, q) =
+      let
+        fun optional 0 = Empty
+          | optional 1 = Quest (n, q)
+          | optional k = Quest (Seq [n, optional (k - 1)], q)
+      in Seq [repeatExactly (n, m), optional (hi - m)] end
 
-  fun repeatAtLeast (n, m) =
-      Seq (repeatExactly (n, m) :: [Star (n, Greedy)])
+  fun repeatAtLeast (n, 0, q) = Star (n, q)
+    | repeatAtLeast (n, m, q) = Seq [repeatExactly (n, m - 1), Plus (n, q)]
+
+  datatype escape = Lit of char | Set of char -> bool
+
+  fun foldPred ({icase, ...} : flags) pred =
+      if icase then fn c => pred c orelse pred (icaseChar c) else pred
+
+  fun literal (c, fl : flags) =
+      if #icase fl andalso Char.isAlpha c
+      then Class (String.str c, foldPred fl (fn x => x = c))
+      else Char c
 
   fun parse input =
       let
@@ -38,21 +54,38 @@ struct
         val groupCtr = ref 1
         val names = ref ([] : (string * int) list)
 
+        (* Copies made by the counted repeats so far. Each copy compiles to at
+           least one instruction, so a pattern over the limit can be rejected
+           before it is expanded. *)
+        val copies = ref 0
+        fun countCopies k =
+            ( copies := !copies + k
+            ; if !copies > maxInstrs then raise Syntax "pattern too large" else ())
+
         fun peek i = if i < n then SOME (String.sub (s, i)) else NONE
 
-        fun parseFlags chars =
+        (* Read "i", "ms-i" and the like from j, applying them to fl. Returns the
+           new flags and the index of the closing ')' or ':'. As in Perl, there
+           may be no flag after the '-'. *)
+        fun parseFlags (j, fl) =
             let
-              fun read acc [] = acc
-                | read acc (#"-" :: rest) = read acc rest
-                | read acc (c :: rest) =
-                    let val delta =
-                            case c of
-                                #"i" => {icase = true, multiline = false, dotall = false}
-                              | #"m" => {icase = false, multiline = true, dotall = false}
-                              | #"s" => {icase = false, multiline = false, dotall = true}
-                              | _ => raise Syntax ("unknown flag " ^ String.str c)
-                    in read (mergeFlags acc delta) rest end
-            in read defaultFlags chars end
+              fun set (c, {icase, multiline, dotall} : flags, on) =
+                  case c of
+                      #"i" => {icase = on, multiline = multiline, dotall = dotall}
+                    | #"m" => {icase = icase, multiline = on, dotall = dotall}
+                    | #"s" => {icase = icase, multiline = multiline, dotall = on}
+                    | _ => raise Syntax ("unknown flag " ^ String.str c)
+              fun read (j, fl, on) =
+                  case peek j of
+                      NONE => raise Syntax "unterminated group"
+                    | SOME c =>
+                        if c = #")" orelse c = #":"
+                        then (fl, j)
+                        else if c = #"-" andalso on then read (j + 1, fl, false)
+                        else if Char.isAlpha c
+                        then read (j + 1, set (c, fl, on), on)
+                        else raise Syntax "invalid group"
+            in read (j, fl, true) end
 
         fun parseRegex (i, fl) = parseAlt (i, fl)
 
@@ -109,28 +142,35 @@ struct
                       | SOME #"{" =>
                           (case parseBrace (j + 1) of
                                SOME (lo, hiOpt, k) =>
-                                 let val r =
+                                 let
+                                   val (quant, k') =
+                                       if peek k = SOME #"?" then (Lazy, k + 1)
+                                       else (Greedy, k)
+                                   val r =
                                        case hiOpt of
-                                           NONE => repeatAtLeast (acc, lo)
-                                         | SOME NONE => repeatExactly (acc, lo)
+                                           NONE => (countCopies lo; repeatAtLeast (acc, lo, quant))
+                                         | SOME NONE => (countCopies lo; repeatExactly (acc, lo))
                                          | SOME (SOME hi) =>
                                              if hi < lo
                                              then raise Syntax
                                                     "quantifier range {m,n} has m > n"
-                                             else repeatBounded (acc, lo, hi)
-                                 in more (r, k, fj, q) end
+                                             else ( countCopies hi
+                                                  ; repeatBounded (acc, lo, hi, quant))
+                                 in more (r, k', fj, q) end
                              | NONE => (acc, j, fj))
                       | _ => (acc, j, fj)
             in more (atom, i1, fl1, Greedy) end
 
         and parseBrace i =
             let
+              (* Counts saturate just above maxInstrs, so they cannot overflow. *)
               fun digits (j, acc, seen) =
                   case peek j of
                       SOME c =>
                         if Char.isDigit c
                         then digits (j + 1,
-                                     acc * 10 + (Char.ord c - Char.ord #"0"),
+                                     Int.min (maxInstrs + 1,
+                                              acc * 10 + (Char.ord c - Char.ord #"0")),
                                      true)
                         else (j, acc, seen)
                     | NONE => (j, acc, seen)
@@ -159,163 +199,172 @@ struct
                 NONE => raise Syntax "unexpected end of pattern"
               | SOME #"(" => parseGroup (i + 1, fl)
               | SOME #"[" => parseClass (i + 1, fl)
-              | SOME #"^" => (Anchor Bol, i + 1, fl)
-              | SOME #"$" => (Anchor Eol, i + 1, fl)
-              | SOME #"." => (Dot, i + 1, fl)
+              | SOME #"^" =>
+                  (Anchor (if #multiline fl then Bol else Bos), i + 1, fl)
+              | SOME #"$" =>
+                  (Anchor (if #multiline fl then Eol else Eos), i + 1, fl)
+              | SOME #"." =>
+                  (if #dotall fl then Class (".", fn _ => true) else Dot, i + 1, fl)
               | SOME #"\\" => parseEscape (i + 1, fl)
               | SOME #")" => raise Syntax "unexpected )"
               | SOME #"*" => raise Syntax "nothing to repeat"
               | SOME #"+" => raise Syntax "nothing to repeat"
               | SOME #"?" => raise Syntax "nothing to repeat"
               | SOME #"|" => raise Syntax "empty alternative"
-              | SOME c => (Char c, i + 1, fl)
+              | SOME c => (literal (c, fl), i + 1, fl)
+
+        (* Body of a group: flags set inside end with it. *)
+        and parseBody (i, fl) =
+            let val (r, k, _) = parseRegex (i, fl)
+            in case peek k of
+                   SOME #")" => (r, k + 1)
+                 | _ => raise Syntax "missing )"
+            end
+
+        and parseNamed (i, fl) =
+            let
+              fun close j =
+                  case peek j of
+                      SOME #">" => j
+                    | SOME _ => close (j + 1)
+                    | NONE => raise Syntax "unterminated group modifier"
+              val j = close i
+              val name = String.substring (s, i, j - i)
+              val () =
+                  if name = "" then raise Syntax "empty group name" else ()
+              val gid = !groupCtr before groupCtr := !groupCtr + 1
+              val () = names := (name, gid) :: !names
+              val (r, k) = parseBody (j + 1, fl)
+            in (NamedCap (name, gid, r), k, fl) end
 
         and parseGroup (i, fl) =
             case peek i of
                 SOME #"?" =>
-                  let
-                    fun readUntil close j acc =
-                        case peek j of
-                            SOME c =>
-                              if c = close
-                              then (String.implode (List.rev acc), j + 1)
-                              else readUntil close (j + 1) (c :: acc)
-                          | NONE => raise Syntax "unterminated group modifier"
-                    val (spec, j) =
-                        case peek (i + 1) of
-                            SOME #":" => ("", i + 2)
-                          | SOME #"<" =>
-                              let val (name, k) = readUntil #">" (i + 2) []
-                              in ("<" ^ name, k) end
-                          | SOME #"P" =>
-                              (case peek (i + 2) of
-                                   SOME #"<" =>
-                                     let val (name, k) = readUntil #">" (i + 3) []
-                                     in ("<" ^ name, k) end
-                                 | _ => raise Syntax "invalid named group")
-                          | SOME c =>
-                              if Char.isAlpha c
-                              then
-                                let
-                                  fun flagChars j acc =
-                                      case peek j of
-                                          SOME c' =>
-                                            if Char.isAlpha c' orelse c' = #"-"
-                                            then flagChars (j + 1) (c' :: acc)
-                                            else (List.rev acc, j)
-                                        | NONE => (List.rev acc, j)
-                                  val (chars, k) = flagChars (i + 1) [c]
-                                in (String.implode chars, k) end
-                              else raise Syntax "invalid group"
-                          | NONE => raise Syntax "unterminated group"
-                  in
-                    case spec of
-                        "" =>
-                          let val (r, k, fk) = parseRegex (j, fl)
-                          in case peek k of
-                                 SOME #")" => (NoCap r, k + 1, fk)
-                               | _ => raise Syntax "missing )"
-                          end
-                      | s =>
-                          if String.sub (s, 0) = #"<"
-                          then
-                            let
-                              val name = String.substring (s, 1, String.size s - 1)
-                              val gid = !groupCtr before groupCtr := !groupCtr + 1
-                              val _ = names := (name, gid) :: !names
-                              val (r, k, fk) = parseRegex (j, fl)
-                            in case peek k of
-                                   SOME #")" =>
-                                     (NamedCap (name, gid, r), k + 1, fk)
-                                 | _ => raise Syntax "missing )"
-                            end
-                          else if Char.isAlpha (String.sub (s, 0))
-                          then
-                            let val fl' = parseFlags (String.explode s)
-                                val (r, k, fk) = parseRegex (j, fl')
-                            in case peek k of
-                                   SOME #")" => (r, k + 1, fk)
-                                 | _ => raise Syntax "missing )"
-                            end
-                          else raise Syntax "invalid group"
-                  end
+                  (case (peek (i + 1), peek (i + 2)) of
+                       (SOME #":", _) =>
+                         let val (r, k) = parseBody (i + 2, fl) in (NoCap r, k, fl) end
+                     | (SOME #"=", _) => raise Syntax "lookaround is not supported"
+                     | (SOME #"!", _) => raise Syntax "lookaround is not supported"
+                     | (SOME #"<", SOME #"=") => raise Syntax "lookaround is not supported"
+                     | (SOME #"<", SOME #"!") => raise Syntax "lookaround is not supported"
+                     | (SOME #"<", _) => parseNamed (i + 2, fl)
+                     | (SOME #"P", SOME #"<") => parseNamed (i + 3, fl)
+                     | (SOME #"P", _) => raise Syntax "invalid named group"
+                     | (SOME c, _) =>
+                         if Char.isAlpha c orelse c = #"-"
+                         then
+                           let val (fl', j) = parseFlags (i + 1, fl)
+                           in
+                             if peek j = SOME #")" then (Empty, j + 1, fl')
+                             else let val (r, k) = parseBody (j + 1, fl')
+                                  in (NoCap r, k, fl) end
+                           end
+                         else raise Syntax "invalid group"
+                     | (NONE, _) => raise Syntax "unterminated group")
               | _ =>
                   let
                     val gid = !groupCtr before groupCtr := !groupCtr + 1
-                    val (r, j, fj) = parseRegex (i, fl)
-                  in case peek j of
-                         SOME #")" => (Cap (gid, r), j + 1, fj)
-                       | _ => raise Syntax "missing )"
-                  end
+                    val (r, k) = parseBody (i, fl)
+                  in (Cap (gid, r), k, fl) end
+
+        (* The escapes shared by atoms and bracket classes; i is the index after
+           the backslash. *)
+        and readEscape i =
+            let
+              fun digitsAt (ok, j, limit) =
+                  if j < limit andalso (case peek j of SOME c => ok c | NONE => false)
+                  then digitsAt (ok, j + 1, limit) else j
+              fun number (radix, a, b) =
+                  valOf (StringCvt.scanString (Int.scan radix) (String.substring (s, a, b - a)))
+            in
+              case peek i of
+                  NONE => raise Syntax "trailing backslash"
+                | SOME c =>
+                    (case c of
+                         #"d" => (Set digitPred, i + 1)
+                       | #"D" => (Set (not o digitPred), i + 1)
+                       | #"w" => (Set wordPred, i + 1)
+                       | #"W" => (Set (not o wordPred), i + 1)
+                       | #"s" => (Set spacePred, i + 1)
+                       | #"S" => (Set (not o spacePred), i + 1)
+                       | #"n" => (Lit #"\n", i + 1)
+                       | #"t" => (Lit #"\t", i + 1)
+                       | #"r" => (Lit #"\r", i + 1)
+                       | #"f" => (Lit #"\f", i + 1)
+                       | #"v" => (Lit #"\v", i + 1)
+                       | #"a" => (Lit #"\a", i + 1)
+                       | #"e" => (Lit #"\027", i + 1)
+                       | #"0" =>
+                           (* \0 and up to two more octal digits, as in Perl *)
+                           let val j = digitsAt (fn x => x >= #"0" andalso x <= #"7",
+                                                 i + 1, i + 3)
+                           in (Lit (Char.chr (number (StringCvt.OCT, i, j))), j) end
+                       | #"x" =>
+                           if digitsAt (Char.isHexDigit, i + 1, i + 3) = i + 3
+                           then (Lit (Char.chr (number (StringCvt.HEX, i + 1, i + 3))), i + 3)
+                           else raise Syntax "\\x needs two hex digits"
+                       | _ =>
+                           if c = #"k" orelse Char.isDigit c
+                           then raise Syntax "backreferences are not supported"
+                           else if Char.isAlpha c andalso not (Char.contains "ijmqyIJMOTY" c)
+                           then raise Syntax ("unknown escape \\" ^ String.str c)
+                           (* punctuation, and the letters that have no meaning
+                              after a backslash in Perl either *)
+                           else (Lit c, i + 1))
+            end
 
         and parseEscape (i, fl) =
             case peek i of
-                NONE => raise Syntax "trailing backslash"
-              | SOME c =>
-                  (case c of
-                       #"d" => (Class ("\\d", digitPred), i + 1, fl)
-                     | #"D" => (Class ("\\D", fn x => not (digitPred x)), i + 1, fl)
-                     | #"w" => (Class ("\\w", wordPred), i + 1, fl)
-                     | #"W" => (Class ("\\W", fn x => not (wordPred x)), i + 1, fl)
-                     | #"s" => (Class ("\\s", spacePred), i + 1, fl)
-                     | #"S" => (Class ("\\S", fn x => not (spacePred x)), i + 1, fl)
-                     | #"A" => (Anchor Bos, i + 1, fl)
-                     | #"z" => (Anchor Eos, i + 1, fl)
-                     | #"b" => (Anchor WordB, i + 1, fl)
-                     | #"B" => (Anchor NotWordB, i + 1, fl)
-                     | _ => (Char c, i + 1, fl))
+                SOME #"A" => (Anchor Bos, i + 1, fl)
+              | SOME #"z" => (Anchor Eos, i + 1, fl)
+              | SOME #"b" => (Anchor WordB, i + 1, fl)
+              | SOME #"B" => (Anchor NotWordB, i + 1, fl)
+              | _ =>
+                  (case readEscape i of
+                       (Lit c, j) => (literal (c, fl), j, fl)
+                     | (Set p, j) => (Class (String.substring (s, i - 1, j - i + 1), p), j, fl))
 
         and parseClass (i, fl) =
             let
               val (neg, i0) =
                   case peek i of SOME #"^" => (true, i + 1) | _ => (false, i)
-              fun collect (ranges, j) =
+              fun item j =
                   case peek j of
                       NONE => raise Syntax "unterminated character class"
-                    | SOME #"]" => (List.rev ranges, j + 1)
-                    | SOME c =>
-                        (case (peek (j + 1), peek (j + 2)) of
-                             (SOME #"-", SOME c2) =>
-                               if c2 = #"]"
-                               then collect ((c, c) :: ranges, j + 1)
-                               else collect ((c, c2) :: ranges, j + 3)
-                           | _ => collect ((c, c) :: ranges, j + 1))
-              val (ranges, j) = collect ([], i0)
-              val label =
-                  (if neg then "[^" else "[")
-                  ^ String.concat
-                      (List.map (fn (a, b) => String.str a ^ "-" ^ String.str b) ranges)
-                  ^ "]"
-              fun inClass ch = List.exists (fn (a, b) => a <= ch andalso ch <= b) ranges
-              val pred = if neg then fn ch => not (inClass ch) else inClass
-            in (Class (label, pred), j, fl) end
+                    | SOME #"\\" =>
+                        if peek (j + 1) = SOME #"b" then (Lit #"\b", j + 2)
+                        else readEscape (j + 1)
+                    | SOME c => (Lit c, j + 1)
+              fun toPred (Lit c) = (fn ch => ch = c)
+                | toPred (Set p) = p
+              (* A ']' in first position is a member, not the end. A '-' next to
+                 a shorthand class or at either end is a literal. *)
+              fun collect (preds, j) =
+                  if peek j = SOME #"]" andalso j > i0 then (List.rev preds, j + 1)
+                  else
+                    case item j of
+                        (Lit lo, k) =>
+                          if peek k = SOME #"-" andalso peek (k + 1) <> SOME #"]"
+                          then
+                            (case item (k + 1) of
+                                 (Lit hi, k') =>
+                                   if hi < lo
+                                   then raise Syntax "reversed range in character class"
+                                   else collect ((fn ch => lo <= ch andalso ch <= hi) :: preds, k')
+                               | (Set p, k') =>
+                                   collect (p :: toPred (Lit #"-") :: toPred (Lit lo) :: preds, k'))
+                          else collect (toPred (Lit lo) :: preds, k)
+                      | (set, k) => collect (toPred set :: preds, k)
+              val (preds, j) = collect ([], i0)
+              (* Case folding applies to the members, before any negation. *)
+              val inClass = foldPred fl (fn ch => List.exists (fn p => p ch) preds)
+              val pred = if neg then not o inClass else inClass
+            in (Class (String.substring (s, i - 1, j - i + 1), pred), j, fl) end
 
-        val (r0, j, fl0) =
-            case peek 0 of
-                SOME #"(" =>
-                  (case peek 1 of
-                       SOME #"?" =>
-                         let
-                           fun flagStart i acc =
-                               case peek i of
-                                   SOME c =>
-                                     if Char.isAlpha c orelse c = #"-"
-                                     then flagStart (i + 1) (c :: acc)
-                                     else (List.rev acc, i)
-                                 | NONE => (List.rev acc, i)
-                           val (chars, k) = flagStart 2 []
-                           val fl' = parseFlags chars
-                         in
-                           if peek k = SOME #")"
-                           then parseRegex (k + 1, fl')
-                           else parseRegex (0, defaultFlags)
-                         end
-                     | _ => parseRegex (0, defaultFlags))
-              | _ => parseRegex (0, defaultFlags)
+        val (r0, j, _) = parseRegex (0, defaultFlags)
       in
         if j = n then
           { ast = r0
-          , flags = fl0
           , ngroup = !groupCtr - 1
           , names = List.rev (!names)
           }

@@ -22,10 +22,16 @@ sig
        literals, '.', '*', '+', '?', '*?', '+?', '??' (lazy quantifiers)
        '|', '( )' capturing groups, '(?: )' non-capturing groups
        '(?<name>...)' / '(?P<name>...)' named captures
-       '[abc]', '[a-z]', '[^...]', '\\d', '\\w', '\\s'
+       '[abc]', '[a-z]', '[^...]', '\\d', '\\w', '\\s', also inside brackets
+       '\\n', '\\t', '\\r', '\\f', '\\v', '\\a', '\\e', '\\0', '\\xHH'; a backslash before
+         any other letter or digit raises `Syntax`, except the letters
+         'ijmqyIJMOTY', which stand for themselves
        '^', '$', '\\A', '\\z', '\\b', '\\B'
-       inline / leading flag groups: '(?i)', '(?m)', '(?s)' and combinations
-       bounded quantifiers '{m}', '{m,}', '{m,n}' on the preceding atom
+       flags 'i', 'm', 's': '(?i)' until the end of the enclosing group,
+         '(?i:...)' for one group, '(?s-i)' to set and clear
+       bounded quantifiers '{m}', '{m,}', '{m,n}' on the preceding atom, lazy
+         with a '?' after them
+       a pattern of more than 500000 instructions raises `Syntax`
 
      Intentionally out of scope: backreferences, lookbehind/lookahead that
      require backtracking. See README. *)
@@ -58,7 +64,9 @@ sig
   val replaceAll
       : re -> (string * (int * int) option vector -> string) -> string -> string
 
-  (* Replace all matches with a literal string, expanding $0..$n and ${name}. *)
+  (* Replace all matches with a template, expanding `$0`..`$n`, `${n}` and
+     `${name}` (the first group of that name that took part); `$$` is a dollar sign and any other `$` is literal. `$10` is
+     group 10 if the pattern has one, otherwise group 1 followed by "0". *)
   val replaceStr : re -> string -> string -> string
 
   (* Split on matches of `re`. Trailing empty segments are kept (Perl-like). *)

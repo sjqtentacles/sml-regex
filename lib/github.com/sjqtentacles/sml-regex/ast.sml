@@ -4,13 +4,15 @@ structure Ast =
 struct
   datatype quant = Greedy | Lazy
 
+  (* Bol and Eol are the (?m) line anchors; without (?m) the parser emits Bos
+     and Eos for '^' and '$'. *)
   datatype anchor =
       Bol | Eol | Bos | Eos | WordB | NotWordB
 
   datatype node =
       Empty
     | Char of char
-    | Dot
+    | Dot                      (* any character but newline *)
     | Class of string * (char -> bool)
     | Alt of node list
     | Seq of node list
@@ -32,11 +34,9 @@ struct
 
   exception Syntax of string
 
-  fun mergeFlags (base : flags) (delta : flags) : flags =
-      { icase = #icase delta orelse #icase base
-      , multiline = #multiline delta orelse #multiline base
-      , dotall = #dotall delta orelse #dotall base
-      }
+  (* Largest compiled program, in instructions. It bounds the expansion of
+     counted repeats, nested ones included. *)
+  val maxInstrs = 500000
 
   fun isWord c =
       Char.isAlphaNum c orelse c = #"_"
@@ -45,10 +45,6 @@ struct
       if Char.isUpper c then Char.toLower c
       else if Char.isLower c then Char.toUpper c
       else c
-
-  fun eqChar (c1, c2, icase) =
-      if icase then c1 = c2 orelse c1 = icaseChar c2
-      else c1 = c2
 
   fun digitPred c = Char.isDigit c
   fun wordPred c = isWord c
